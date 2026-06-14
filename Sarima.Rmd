@@ -1,0 +1,969 @@
+---
+title: "Sarima"
+author: "Muhammad Ilham Gustami"
+date: "2026-06-10"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# =============================================================================
+# ANALISIS DERET WAKTU: WISATAWAN MANCANEGARA (WISMAN)
+# Periode Data  : Januari 2013 – Desember 2025
+# In-sample     : Januari 2013 – Desember 2023
+# Out-sample    : Januari 2024 – Desember 2025
+# Peramalan     : Januari 2026 – April 2026
+# =============================================================================
+# Catatan: Pastikan file "wisman1325.csv" berada di working directory Anda,
+#          atau sesuaikan path pada fungsi read.csv() di bawah ini.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# 0. INSTALASI DAN PEMUATAN LIBRARY
+# -----------------------------------------------------------------------------
+# Fungsi berikut memeriksa apakah package sudah terinstal; jika belum, 
+# otomatis menginstalnya sebelum memuatnya ke sesi R.
+
+packages_required <- c(
+  "forecast",   # auto.arima, Arima, accuracy, ndiffs, nsdiffs
+  "tseries",    # uji ADF, KPSS, Jarque-Bera
+  "uroot",      # uji HEGY untuk seasonal unit root bulanan
+  "ggplot2",    # visualisasi berbasis grammar of graphics
+  "dplyr",      # manipulasi data (filter, mutate, summarise)
+  "lubridate",  # parsing tanggal
+  "scales",     # format label sumbu (comma, percent)
+  "gridExtra",  # menggabungkan beberapa panel ggplot
+  "knitr"       # kable() untuk tabel yang rapi
+)
+
+for (pkg in packages_required) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+  library(pkg, character.only = TRUE)
+}
+
+# Seed untuk reprodusibilitas (bila ada proses stokastik)
+set.seed(2025)
+```
+
+
+```{r}
+# =============================================================================
+# BAGIAN 1: PEMBAGIAN DATA DAN EKSPLORASI AWAL
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1.1 Memuat dan Membersihkan Data
+# -----------------------------------------------------------------------------
+
+# Membaca file CSV
+raw_data <- read.csv("wisman1325.csv", stringsAsFactors = FALSE)
+setwd("D:/Semester 6/Pemodelan Runtut waktu/tugas/Sarima")
+# Cek struktur awal data
+cat("=== Struktur Data Mentah ===\n")
+str(raw_data)
+cat("\n")
+
+# Periksa apakah ada nilai yang hilang (NA)
+cat("Jumlah nilai NA per kolom:\n")
+print(colSums(is.na(raw_data)))
+cat("\n")
+
+# Mengonversi kolom Wisman menjadi numerik (untuk berjaga-jaga jika ada koma)
+raw_data$Wisman <- as.numeric(gsub(",", "", raw_data$Wisman))
+
+# Membuat objek time series (ts) lengkap: Jan 2013 – Des 2025
+# frequency = 12 karena data bulanan; start = c(2013, 1) = Januari 2013
+wisman_ts <- ts(
+  data      = raw_data$Wisman,
+  start     = c(2013, 1),
+  frequency = 12
+)
+
+cat("=== Ringkasan Objek Time Series ===\n")
+print(wisman_ts)
+cat("\n")
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 1.2 Pembagian In-sample dan Out-sample
+# -----------------------------------------------------------------------------
+
+# In-sample  : Jan 2013 – Des 2023 (132 observasi = 11 tahun)
+# Out-sample : Jan 2024 – Des 2025 (24 observasi = 2 tahun)
+
+wisman_in  <- window(wisman_ts, start = c(2013, 1), end = c(2023, 12))
+wisman_out <- window(wisman_ts, start = c(2024, 1), end = c(2025, 12))
+
+cat("=== Ukuran Data ===\n")
+cat("Jumlah observasi in-sample  :", length(wisman_in), "\n")
+cat("Jumlah observasi out-sample :", length(wisman_out), "\n\n")
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 1.3 Statistik Deskriptif
+# -----------------------------------------------------------------------------
+
+cat("=== Statistik Deskriptif – Data Penuh (2013–2025) ===\n")
+print(summary(as.numeric(wisman_ts)))
+
+cat("\n=== Statistik Deskriptif – Data In-sample (2013–2023) ===\n")
+print(summary(as.numeric(wisman_in)))
+
+# Rata-rata bulanan (bulan per bulan) untuk melihat pola musiman
+# Mengekstrak indeks bulan dari objek ts menggunakan cycle()
+bulan_label <- c("Jan","Feb","Mar","Apr","Mei","Jun",
+                  "Jul","Agu","Sep","Okt","Nov","Des")
+
+rata_bulanan <- tapply(as.numeric(wisman_in),
+                       cycle(wisman_in),
+                       mean)
+names(rata_bulanan) <- bulan_label
+
+cat("\n=== Rata-Rata Wisatawan per Bulan (In-sample 2013–2023) ===\n")
+print(round(rata_bulanan))
+
+# Tampilkan bulan dengan wisatawan tertinggi dan terendah
+cat("\nBulan tertinggi :", names(which.max(rata_bulanan)), 
+    "->", round(max(rata_bulanan)), "\n")
+cat("Bulan terendah  :", names(which.min(rata_bulanan)), 
+    "->", round(min(rata_bulanan)), "\n\n")
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 1.4 Visualisasi Deret Waktu
+# -----------------------------------------------------------------------------
+
+# Membuat data frame untuk ggplot
+df_full <- data.frame(
+  Waktu  = as.numeric(time(wisman_ts)),
+  Wisman = as.numeric(wisman_ts),
+  Status = ifelse(as.numeric(time(wisman_ts)) <= 2023.917,
+                  "In-sample (2013–2023)", "Out-sample (2024–2025)")
+)
+```
+
+
+```{r}
+# 1.4.1 Grafik deret waktu penuh dengan anotasi COVID-19
+p_full <- ggplot(df_full, aes(x = Waktu, y = Wisman, colour = Status)) +
+  geom_line(linewidth = 0.8) +
+  # Arsiran periode COVID (Mar 2020 – Des 2021)
+  annotate("rect",
+           xmin = 2020 + 2/12, xmax = 2021 + 12/12,
+           ymin = -Inf, ymax = Inf,
+           fill = "red", alpha = 0.08) +
+  annotate("text",
+           x = 2021.0, y = max(df_full$Wisman) * 0.95,
+           label = "Pandemi\nCOVID-19",
+           colour = "red3", size = 3.2, fontface = "italic") +
+  # Garis pemisah in-sample / out-sample
+  geom_vline(xintercept = 2024, linetype = "dashed",
+             colour = "grey40", linewidth = 0.7) +
+  annotate("text",
+           x = 2024.05, y = max(df_full$Wisman) * 0.85,
+           label = "Batas\nOut-sample",
+           colour = "grey40", size = 3, hjust = 0) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_colour_manual(values = c("steelblue", "darkorange")) +
+  labs(
+    title    = "Deret Waktu Wisatawan Mancanegara ke Indonesia",
+    subtitle = "Januari 2013 – Desember 2025 | Pemisah In-sample vs Out-sample",
+    x        = "Tahun",
+    y        = "Jumlah Wisatawan",
+    colour   = "Partisi Data",
+    caption  = "Sumber: Data wisman1325.csv"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom",
+        plot.title = element_text(face = "bold"))
+
+print(p_full)
+```
+
+
+```{r}
+# 1.4.2 Grafik musiman (seasonal plot) menggunakan in-sample
+# Menggunakan fungsi ggseasonplot dari forecast
+p_seasonal <- ggseasonplot(wisman_in,
+                           year.labels      = TRUE,
+                           year.labels.left = TRUE) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title    = "Seasonal Plot – Wisatawan Mancanegara",
+    subtitle = "In-sample 2013–2023",
+    x        = "Bulan",
+    y        = "Jumlah Wisatawan"
+  ) +
+  theme_bw(base_size = 11)
+
+print(p_seasonal)
+```
+
+
+```{r}
+# 1.4.3 Subseries plot: tren tiap bulan selama periode in-sample
+p_subseries <- ggsubseriesplot(wisman_in) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title    = "Subseries Plot – Rata-Rata & Tren per Bulan",
+    subtitle = "In-sample 2013–2023",
+    x        = "Bulan",
+    y        = "Jumlah Wisatawan"
+  ) +
+  theme_bw(base_size = 11)
+
+print(p_subseries)
+```
+
+
+```{r}
+# 1.4.4 Dekomposisi deret waktu (STL: Seasonal-Trend Loess)
+# STL lebih robust terhadap outlier dibandingkan classical decomposition
+wisman_stl <- stl(wisman_in, s.window = "periodic", robust = TRUE)
+
+cat("=== Ringkasan Dekomposisi STL ===\n")
+print(summary(wisman_stl))
+
+# Plot dekomposisi STL
+plot(wisman_stl,
+     main = "Dekomposisi STL – Wisman In-sample (2013–2023)")
+```
+
+
+```{r}
+# =============================================================================
+# BAGIAN 2: IDENTIFIKASI MODEL (STASIONERITAS & MODEL TENTATIF)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 2.1 Pemeriksaan Stasioneritas terhadap Ragam (Transformasi Box-Cox)
+# -----------------------------------------------------------------------------
+
+# Estimasi parameter lambda Box-Cox secara otomatis
+lambda_bc <- BoxCox.lambda(wisman_in)
+cat("=== Transformasi Box-Cox ===\n")
+cat("Lambda optimal (Box-Cox):", round(lambda_bc, 4), "\n")
+cat("Interpretasi: lambda ≈ 0 → transformasi log; lambda ≈ 1 → tidak perlu transformasi\n\n")
+
+# Jika lambda mendekati 0, gunakan transformasi log; jika mendekati 1, tidak perlu
+# Tetap gunakan lambda empiris dari BoxCox.lambda() agar konsisten
+wisman_bc <- BoxCox(wisman_in, lambda = lambda_bc)
+
+# Plot perbandingan data asli vs data setelah Box-Cox
+par(mfrow = c(2, 1), mar = c(4, 4, 2, 1))
+plot(wisman_in,
+     main = "Data Asli (Original)",
+     ylab = "Jumlah Wisatawan", xlab = "Tahun",
+     col = "steelblue", lwd = 1.5)
+plot(wisman_bc,
+     main = paste0("Setelah Transformasi Box-Cox (lambda = ",
+                   round(lambda_bc, 3), ")"),
+     ylab = "Wisman (transformed)", xlab = "Tahun",
+     col = "darkorange", lwd = 1.5)
+par(mfrow = c(1, 1))
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 2.2 Penentuan Jumlah Diferensiasi (ndiffs & nsdiffs)
+# -----------------------------------------------------------------------------
+
+# ndiffs(): jumlah diferensiasi reguler yang diperlukan (menggunakan uji KPSS)
+d_regular  <- ndiffs(wisman_bc, test = "kpss")
+
+# nsdiffs(): jumlah diferensiasi musiman yang diperlukan (menggunakan uji OCSB)
+D_seasonal <- nsdiffs(wisman_bc, test = "ocsb")
+
+cat("=== Jumlah Diferensiasi yang Diperlukan ===\n")
+cat("Diferensiasi reguler (d) :", d_regular, "\n")
+cat("Diferensiasi musiman (D) :", D_seasonal, "\n\n")
+
+# Menerapkan diferensiasi sesuai hasil ndiffs/nsdiffs
+wisman_diff <- wisman_bc
+
+if (D_seasonal > 0) {
+  wisman_diff <- diff(wisman_diff, lag = 12, differences = D_seasonal)
+  cat("Diferensiasi musiman lag-12 diterapkan sebanyak", D_seasonal, "kali.\n")
+}
+
+if (d_regular > 0) {
+  wisman_diff <- diff(wisman_diff, differences = d_regular)
+  cat("Diferensiasi reguler diterapkan sebanyak", d_regular, "kali.\n")
+}
+cat("\n")
+
+# Uji stasioneritas data yang sudah didifferensiasi
+cat("=== Uji KPSS pada Data Stasioner ===\n")
+kpss_result <- kpss.test(wisman_diff, null = "Level")
+print(kpss_result)
+cat("Interpretasi: Jika p-value > 0.05, data SUDAH STASIONER (gagal tolak H0 stasioner).\n\n")
+
+cat("=== Uji ADF pada Data Stasioner ===\n")
+adf_result <- adf.test(wisman_diff)
+print(adf_result)
+cat("Interpretasi: Jika p-value < 0.05, data SUDAH STASIONER (tolak H0 unit root).\n\n")
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 2.3 Uji HEGY (Seasonal Unit Root) – Package uroot
+# -----------------------------------------------------------------------------
+# Uji HEGY memeriksa unit root pada semua frekuensi musiman sekaligus.
+# Hipotesis nol: terdapat unit root musiman pada frekuensi tertentu.
+# Jika statistik HEGY signifikan (p-value < 0.05) → TOLAK H0 → tidak ada unit root.
+#
+# Referensi: Hylleberg, Engle, Granger & Yoo (1990); Materi Kuliah 6.
+
+cat("=== Uji HEGY (Seasonal Unit Root) – Package uroot ===\n")
+cat("Catatan: Uji diterapkan pada data SEBELUM diferensiasi musiman.\n\n")
+
+# hegy.test() dari package uroot
+# - lag.method = "AIC" untuk pemilihan lag otomatis
+# - deterministic = c(1,1,1): konstanta, tren linear, dummy musiman
+tryCatch({
+  hegy_result <- hegy.test(
+    x           = wisman_bc,          # data setelah Box-Cox, sebelum differencing
+    itsd        = c(1, 1, 1),         # intercept, trend, seasonal dummies
+    regvar      = 0,                  # tidak ada variabel eksogen tambahan
+    selectlags  = list(mode = "aic",  # pemilihan lag pakai AIC
+                       Pmax = 12)     # lag maksimum 12
+  )
+  cat("Hasil Uji HEGY:\n")
+  print(hegy_result)
+  cat("\nInterpretasi:\n")
+  cat("- pi_1 : unit root pada frekuensi nol (nol-frekuensi / regular unit root)\n")
+  cat("- pi_2 : unit root musiman pada frekuensi π (setiap 2 bulan)\n")
+  cat("- F-statistik untuk pasangan frekuensi musiman lainnya\n")
+  cat("- Jika p-value < 0.05 → tolak H0 unit root pada frekuensi tersebut\n\n")
+}, error = function(e) {
+  cat("PERINGATAN: Uji HEGY gagal dijalankan. Error:\n", conditionMessage(e), "\n")
+  cat("Kemungkinan penyebab: package 'uroot' belum terinstal atau versi tidak kompatibel.\n")
+  cat("Instalasi manual: install.packages('uroot')\n\n")
+})
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 2.4 Plot ACF dan PACF Data Stasioner
+# -----------------------------------------------------------------------------
+# ACF dan PACF digunakan untuk mengidentifikasi orde model ARIMA secara manual.
+#
+# Panduan pembacaan:
+# - ACF: MA(q)   → cut off setelah lag q; AR(p) → damped exponential/sinusoid
+# - PACF: AR(p)  → cut off setelah lag p; MA(q) → damped exponential/sinusoid
+# - Lag musiman (12, 24, ...): AR(P), MA(Q) musiman
+
+cat("=== Plot ACF dan PACF Data Stasioner ===\n")
+par(mfrow = c(2, 1), mar = c(4, 4, 3, 1))
+
+acf(wisman_diff,
+    lag.max = 48,
+    main    = paste0("ACF – Wisman (setelah ", D_seasonal, "x diff musiman + ",
+                     d_regular, "x diff reguler)"),
+    col     = "steelblue", lwd = 2)
+abline(v = seq(0, 48, by = 12), col = "grey70", lty = 2)   # tanda lag musiman
+
+pacf(wisman_diff,
+     lag.max = 48,
+     main    = paste0("PACF – Wisman (setelah ", D_seasonal, "x diff musiman + ",
+                      d_regular, "x diff reguler)"),
+     col     = "darkorange", lwd = 2)
+abline(v = seq(0, 48, by = 12), col = "grey70", lty = 2)
+
+par(mfrow = c(1, 1))
+
+cat("Perhatikan:\n")
+cat("- Lag 1, 2, ... : komponen AR/MA non-musiman (p, q)\n")
+cat("- Lag 12, 24   : komponen AR/MA musiman (P, Q) pada S=12\n\n")
+```
+
+
+```{r}
+# =============================================================================
+# BAGIAN 3: ESTIMASI DAN DIAGNOSTIK MODEL
+# =============================================================================
+
+# Daftar model yang akan diestimasi:
+# Model 1: auto.arima (benchmark otomatis)
+# Model 2: Airline Model SARIMA(0,1,1)(0,1,1)_12 (model klasik Box-Jenkins)
+# Model 3: SARIMA(1,1,1)(0,1,1)_12 (menambah komponen AR non-musiman)
+# Model 4: SARIMA(0,1,1)(1,1,1)_12 (menambah komponen AR musiman)
+# Model 5: SARIMA(2,1,0)(0,1,1)_12 (alternatif dengan AR non-musiman orde 2)
+#
+# Semua model diestimasi pada data IN-SAMPLE menggunakan transformasi Box-Cox.
+
+# Nilai lambda untuk dipakai dalam semua model (konsistensi)
+lam <- lambda_bc
+lam
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 3.1 Fungsi Bantu: Estimasi, Diagnostik, dan Ringkasan Model
+# -----------------------------------------------------------------------------
+
+fit_and_diagnose <- function(data, order, seasonal, model_name, lambda = NULL) {
+  # Menyesuaikan parameter lambda: NULL berarti tanpa transformasi
+  if (is.null(lambda)) {
+    model <- Arima(data, order = order, seasonal = seasonal,
+                   include.constant = FALSE)
+  } else {
+    model <- Arima(data, order = order, seasonal = seasonal,
+                   lambda = lambda, include.constant = FALSE)
+  }
+  
+  cat("\n", strrep("=", 65), "\n")
+  cat("MODEL:", model_name, "\n")
+  cat(strrep("=", 65), "\n")
+  
+  # Ringkasan model: parameter + AIC + BIC
+  print(summary(model))
+  
+  # Koefisien + standar error + t-value (signifikansi manual)
+  coef_tbl <- data.frame(
+    Koefisien  = round(coef(model), 4),
+    Std_Error  = round(sqrt(diag(vcov(model))), 4),
+    t_value    = round(coef(model) / sqrt(diag(vcov(model))), 3)
+  )
+  cat("\nSignifikansi Koefisien (|t| > 1.96 → signifikan pada α=5%):\n")
+  print(coef_tbl)
+  
+  # Uji Ljung-Box pada residual
+  lb_test <- Box.test(residuals(model), lag = 24, type = "Ljung-Box",
+                      fitdf = sum(order[c(1, 3)]) + sum(seasonal$order[c(1, 3)]))
+  cat("\nUji Ljung-Box (lag = 24):\n")
+  cat("  Statistik:", round(lb_test$statistic, 4),
+      " | p-value:", round(lb_test$p.value, 4), "\n")
+  cat("  Interpretasi:", ifelse(lb_test$p.value > 0.05,
+                                "GAGAL TOLAK H0 → Residual white noise ✓",
+                                "TOLAK H0     → Residual BUKAN white noise ✗"), "\n")
+  
+  # Uji normalitas Jarque-Bera
+  jb_test <- jarque.bera.test(residuals(model))
+  cat("\nUji Jarque-Bera (normalitas residual):\n")
+  cat("  Statistik:", round(jb_test$statistic, 4),
+      " | p-value:", round(jb_test$p.value, 4), "\n")
+  cat("  Interpretasi:", ifelse(jb_test$p.value > 0.05,
+                                "GAGAL TOLAK H0 → Residual berdistribusi normal ✓",
+                                "TOLAK H0     → Residual TIDAK normal ✗"), "\n")
+  
+  # Plot ACF/PACF residual + histogram
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+  plot(residuals(model),
+       main = paste("Residual –", model_name),
+       ylab = "Residual", xlab = "Waktu", col = "steelblue")
+  abline(h = 0, col = "red", lty = 2)
+  acf(residuals(model),  lag.max = 36,
+      main = paste("ACF Residual –", model_name), col = "steelblue")
+  pacf(residuals(model), lag.max = 36,
+       main = paste("PACF Residual –", model_name), col = "darkorange")
+  hist(residuals(model), breaks = 15, probability = TRUE,
+       main = paste("Histogram Residual –", model_name),
+       xlab = "Residual", col = "lightblue", border = "white")
+  curve(dnorm(x, mean = mean(residuals(model)),
+              sd   = sd(residuals(model))),
+        add = TRUE, col = "red3", lwd = 2)
+  par(mfrow = c(1, 1))
+  
+  return(model)
+}
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 3.2 Estimasi Semua Model
+# -----------------------------------------------------------------------------
+
+# --- Model 1: auto.arima (dengan transformasi Box-Cox) ---
+cat("\n", strrep("=", 65), "\n")
+cat("MODEL 1: AUTO.ARIMA (Benchmark Otomatis)\n")
+cat(strrep("=", 65), "\n")
+
+model1_auto <- auto.arima(
+  wisman_in,
+  lambda           = lam,      # transformasi Box-Cox
+  stepwise         = FALSE,    # pencarian menyeluruh (lebih akurat, lebih lambat)
+  approximation    = FALSE,    # estimasi penuh (bukan aproksimasi)
+  seasonal         = TRUE,
+  trace            = TRUE,     # tampilkan semua model yang dicoba
+  allowdrift       = FALSE
+)
+cat("\nModel terpilih auto.arima:\n")
+print(summary(model1_auto))
+
+# Uji diagnostik residual model 1
+lb_m1 <- Box.test(residuals(model1_auto), lag = 24, type = "Ljung-Box",
+                  fitdf = length(coef(model1_auto)))
+jb_m1 <- jarque.bera.test(residuals(model1_auto))
+cat("\nUji Ljung-Box   – p-value:", round(lb_m1$p.value, 4), "\n")
+cat("Uji Jarque-Bera – p-value:", round(jb_m1$p.value, 4), "\n")
+
+# Plot diagnostik model 1
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+plot(residuals(model1_auto),
+     main = "Residual – AUTO.ARIMA", ylab = "Residual",
+     xlab = "Waktu", col = "steelblue")
+abline(h = 0, col = "red", lty = 2)
+acf(residuals(model1_auto),  lag.max = 36,
+    main = "ACF Residual – AUTO.ARIMA", col = "steelblue")
+pacf(residuals(model1_auto), lag.max = 36,
+     main = "PACF Residual – AUTO.ARIMA", col = "darkorange")
+hist(residuals(model1_auto), breaks = 15, probability = TRUE,
+     main = "Histogram Residual – AUTO.ARIMA",
+     xlab = "Residual", col = "lightblue", border = "white")
+curve(dnorm(x, mean = mean(residuals(model1_auto)),
+            sd   = sd(residuals(model1_auto))),
+      add = TRUE, col = "red3", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+
+```{r}
+# --- Model 2: Airline SARIMA(0,1,1)(0,1,1)_12 ---
+model2_airline <- fit_and_diagnose(
+  data       = wisman_in,
+  order      = c(0, 1, 1),
+  seasonal   = list(order = c(0, 1, 1), period = 12),
+  model_name = "Model 2 – Airline SARIMA(0,1,1)(0,1,1)_12",
+  lambda     = lam
+)
+```
+
+
+```{r}
+# --- Model 3: SARIMA(1,1,1)(0,1,1)_12 ---
+model3 <- fit_and_diagnose(
+  data       = wisman_in,
+  order      = c(1, 1, 1),
+  seasonal   = list(order = c(0, 1, 1), period = 12),
+  model_name = "Model 3 – SARIMA(1,1,1)(0,1,1)_12",
+  lambda     = lam
+)
+```
+
+
+```{r}
+# --- Model 4: SARIMA(0,1,1)(1,1,1)_12 ---
+model4 <- fit_and_diagnose(
+  data       = wisman_in,
+  order      = c(0, 1, 1),
+  seasonal   = list(order = c(1, 1, 1), period = 12),
+  model_name = "Model 4 – SARIMA(0,1,1)(1,1,1)_12",
+  lambda     = lam
+)
+```
+
+
+```{r}
+# --- Model 5: SARIMA(2,1,0)(0,1,1)_12 ---
+model5 <- fit_and_diagnose(
+  data       = wisman_in,
+  order      = c(2, 1, 0),
+  seasonal   = list(order = c(0, 1, 1), period = 12),
+  model_name = "Model 5 – SARIMA(2,1,0)(0,1,1)_12",
+  lambda     = lam
+)
+```
+
+
+```{r}
+# =============================================================================
+# BAGIAN 4: EVALUASI MODEL (OUT-SAMPLE)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 4.1 Fungsi Hitung Metrik Akurasi
+# -----------------------------------------------------------------------------
+
+# Fungsi untuk menghitung RMSE, MAE, dan MAPE secara manual
+eval_metrics <- function(actual, forecast_val) {
+  error  <- actual - forecast_val
+  rmse   <- sqrt(mean(error^2))
+  mae    <- mean(abs(error))
+  mape   <- mean(abs(error / actual)) * 100
+  return(c(RMSE = rmse, MAE = mae, MAPE = mape))
+}
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 4.2 Forecasting Out-Sample (24 bulan: Jan 2024 – Des 2025)
+# -----------------------------------------------------------------------------
+
+n_out <- length(wisman_out)   # = 24
+
+# Buat forecast untuk masing-masing model
+fc1 <- forecast(model1_auto,   h = n_out, lambda = lam)
+fc2 <- forecast(model2_airline,h = n_out, lambda = lam)
+fc3 <- forecast(model3,        h = n_out, lambda = lam)
+fc4 <- forecast(model4,        h = n_out, lambda = lam)
+fc5 <- forecast(model5,        h = n_out, lambda = lam)
+
+# Nilai titik (point forecast) dalam skala asli
+pred1 <- as.numeric(fc1$mean)
+pred2 <- as.numeric(fc2$mean)
+pred3 <- as.numeric(fc3$mean)
+pred4 <- as.numeric(fc4$mean)
+pred5 <- as.numeric(fc5$mean)
+
+actual_out <- as.numeric(wisman_out)
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 4.3 Tabel Perbandingan Akurasi dan Kriteria Informasi
+# -----------------------------------------------------------------------------
+
+# Hitung metrik untuk setiap model
+m1_met  <- eval_metrics(actual_out, pred1)
+m2_met  <- eval_metrics(actual_out, pred2)
+m3_met  <- eval_metrics(actual_out, pred3)
+m4_met  <- eval_metrics(actual_out, pred4)
+m5_met  <- eval_metrics(actual_out, pred5)
+
+# Dapatkan nama model auto.arima secara dinamis
+nama_model1 <- paste0("AUTO.ARIMA ", model1_auto$arma[c(1,6,2,3,7,4)])
+
+tabel_perbandingan <- data.frame(
+  Model = c(
+    paste0("M1 - ", as.character(model1_auto)),
+    "M2 - Airline SARIMA(0,1,1)(0,1,1)_12",
+    "M3 - SARIMA(1,1,1)(0,1,1)_12",
+    "M4 - SARIMA(0,1,1)(1,1,1)_12",
+    "M5 - SARIMA(2,1,0)(0,1,1)_12"
+  ),
+  AIC  = round(c(model1_auto$aic, model2_airline$aic,
+                  model3$aic, model4$aic, model5$aic), 2),
+  BIC  = round(c(model1_auto$bic, model2_airline$bic,
+                  model3$bic, model4$bic, model5$bic), 2),
+  RMSE = round(c(m1_met["RMSE"], m2_met["RMSE"], m3_met["RMSE"],
+                  m4_met["RMSE"], m5_met["RMSE"]), 1),
+  MAE  = round(c(m1_met["MAE"],  m2_met["MAE"],  m3_met["MAE"],
+                  m4_met["MAE"],  m5_met["MAE"]),  1),
+  MAPE = round(c(m1_met["MAPE"], m2_met["MAPE"], m3_met["MAPE"],
+                  m4_met["MAPE"], m5_met["MAPE"]), 3)
+)
+
+cat("\n", strrep("=", 65), "\n")
+cat("TABEL PERBANDINGAN MODEL\n")
+cat(strrep("=", 65), "\n")
+print(knitr::kable(tabel_perbandingan,
+                   align = "lrrrrr",
+                   col.names = c("Model", "AIC", "BIC",
+                                 "RMSE", "MAE", "MAPE (%)"),
+                   caption = "Perbandingan Model SARIMA – Out-sample Jan 2024 – Des 2025"))
+
+# Tentukan model terbaik berdasarkan RMSE out-sample terkecil
+best_idx  <- which.min(tabel_perbandingan$RMSE)
+best_name <- tabel_perbandingan$Model[best_idx]
+
+cat("\n>>> MODEL TERBAIK (RMSE terendah):", best_name, "\n")
+cat("    RMSE:", tabel_perbandingan$RMSE[best_idx],
+    "| MAE:", tabel_perbandingan$MAE[best_idx],
+    "| MAPE:", tabel_perbandingan$MAPE[best_idx], "%\n\n")
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 4.4 Visualisasi Perbandingan Forecast Out-Sample vs Aktual
+# -----------------------------------------------------------------------------
+
+# Buat label waktu untuk out-sample (Jan 2024 – Des 2025)
+waktu_out <- seq(as.Date("2024-01-01"), by = "month", length.out = n_out)
+
+# Data frame untuk plot out-sample
+df_out <- data.frame(
+  Waktu   = waktu_out,
+  Aktual  = actual_out,
+  Model1  = pred1,
+  Model2  = pred2,
+  Model3  = pred3,
+  Model4  = pred4,
+  Model5  = pred5
+)
+
+# Reshape ke format panjang untuk ggplot
+df_out_long <- tidyr::pivot_longer(
+  df_out,
+  cols      = -Waktu,
+  names_to  = "Model",
+  values_to = "Nilai"
+)
+
+# Plot semua model vs aktual
+p_compare <- ggplot(df_out_long, aes(x = Waktu, y = Nilai,
+                                      colour = Model, linetype = Model)) +
+  geom_line(linewidth = 0.85) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_colour_manual(values = c("black", "steelblue", "firebrick",
+                                  "darkgreen", "darkorange", "purple")) +
+  scale_linetype_manual(values = c("solid", "dashed", "dotdash",
+                                    "dotted", "longdash", "twodash")) +
+  labs(
+    title    = "Perbandingan Hasil Forecast Out-Sample vs Data Aktual",
+    subtitle = "Januari 2024 – Desember 2025",
+    x        = "Bulan",
+    y        = "Jumlah Wisatawan",
+    colour   = "Model / Aktual",
+    linetype = "Model / Aktual",
+    caption  = "Aktual = garis hitam tebal"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position = "bottom",
+        legend.text = element_text(size = 8))
+
+print(p_compare)
+```
+
+
+```{r}
+# =============================================================================
+# BAGIAN 5: PERAMALAN MASA DEPAN (JANUARI 2026 – APRIL 2026)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 5.1 Pemilihan Model Terbaik dan Refitting pada Data Penuh
+# -----------------------------------------------------------------------------
+# Catatan: Model terbaik di-refit menggunakan SELURUH data (2013–2025)
+#          agar peramalan memanfaatkan informasi terkini sebelum melakukan
+#          proyeksi ke depan. Orde model dipertahankan sama.
+
+cat("=== PERAMALAN MASA DEPAN: Januari 2026 – April 2026 ===\n\n")
+
+# Pilih model berdasarkan indeks terbaik
+model_list <- list(model1_auto, model2_airline, model3, model4, model5)
+best_model_insample <- model_list[[best_idx]]
+
+# Ambil spesifikasi orde model terbaik
+best_order    <- best_model_insample$arma[c(1, 6, 2)]    # p, d, q
+best_seasonal <- list(
+  order  = best_model_insample$arma[c(3, 7, 4)],         # P, D, Q
+  period = 12
+)
+
+cat("Spesifikasi model terbaik:\n")
+cat("  ARIMA order    :", best_order, "\n")
+cat("  Seasonal order :", best_seasonal$order, "| Periode: 12\n\n")
+
+# Refit model terbaik pada DATA PENUH (Jan 2013 – Des 2025)
+model_final <- Arima(
+  wisman_ts,
+  order            = best_order,
+  seasonal         = best_seasonal,
+  lambda           = lam,
+  include.constant = FALSE
+)
+
+cat("Ringkasan Model Final (difit pada data penuh 2013–2025):\n")
+print(summary(model_final))
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 5.2 Peramalan 4 Bulan ke Depan (Jan 2026 – Apr 2026)
+# -----------------------------------------------------------------------------
+
+n_future <- 4    # Januari, Februari, Maret, April 2026
+
+fc_future <- forecast(
+  model_final,
+  h      = n_future,
+  lambda = lam,
+  level  = c(80, 95)   # selang kepercayaan 80% dan 95%
+)
+
+# Buat tabel ringkasan hasil peramalan
+waktu_future <- c("Januari 2026", "Februari 2026",
+                   "Maret 2026", "April 2026")
+
+tabel_forecast <- data.frame(
+  Periode       = waktu_future,
+  Point_Forecast = round(as.numeric(fc_future$mean), 0),
+  Lo_80          = round(as.numeric(fc_future$lower[, 1]), 0),
+  Hi_80          = round(as.numeric(fc_future$upper[, 1]), 0),
+  Lo_95          = round(as.numeric(fc_future$lower[, 2]), 0),
+  Hi_95          = round(as.numeric(fc_future$upper[, 2]), 0)
+)
+
+cat("\n", strrep("=", 70), "\n")
+cat("TABEL HASIL PERAMALAN: Januari 2026 – April 2026\n")
+cat(strrep("=", 70), "\n")
+print(knitr::kable(
+  tabel_forecast,
+  align     = "lrrrrr",
+  col.names = c("Periode", "Forecast", "Lo 80%", "Hi 80%", "Lo 95%", "Hi 95%"),
+  caption   = "Peramalan Wisatawan Mancanegara – Model Terbaik",
+  format.args = list(big.mark = ".")
+))
+```
+
+
+```{r}
+# -----------------------------------------------------------------------------
+# 5.3 Visualisasi Peramalan Final
+# -----------------------------------------------------------------------------
+
+# Grafik peramalan lengkap: data historis + out-sample + forecast masa depan
+# Menampilkan 3 tahun terakhir + forecast untuk keterbacaan
+
+plot(fc_future,
+     include    = 36,               # tampilkan 36 bulan historis terakhir
+     shadecols  = c("lightblue", "skyblue"),
+     fcol       = "firebrick",      # warna garis forecast
+     flty       = 1,
+     main       = paste0("Forecast Wisatawan Mancanegara – ",
+                         best_name, "\nJanuari 2026 – April 2026"),
+     ylab       = "Jumlah Wisatawan",
+     xlab       = "Tahun")
+legend("topleft",
+       legend = c("Data Historis", "Forecast", "CI 80%", "CI 95%"),
+       col    = c("black", "firebrick", "skyblue", "lightblue"),
+       lty    = c(1, 1, NA, NA),
+       pch    = c(NA, NA, 15, 15),
+       pt.cex = 1.5,
+       bty    = "n")
+
+# Alternatif: Plot menggunakan ggplot2 untuk tampilan yang lebih profesional
+# Gabungkan data historis (2023–2025) dan forecast 2026
+
+# Data historis: 3 tahun terakhir (Jan 2023 – Des 2025)
+hist_recent <- window(wisman_ts, start = c(2023, 1))
+df_hist <- data.frame(
+  Waktu  = seq(as.Date("2023-01-01"), by = "month",
+               length.out = length(hist_recent)),
+  Wisman = as.numeric(hist_recent),
+  Tipe   = "Historis"
+)
+
+# Data forecast
+df_fc <- data.frame(
+  Waktu     = seq(as.Date("2026-01-01"), by = "month", length.out = n_future),
+  Wisman    = as.numeric(fc_future$mean),
+  Lo_80     = as.numeric(fc_future$lower[, 1]),
+  Hi_80     = as.numeric(fc_future$upper[, 1]),
+  Lo_95     = as.numeric(fc_future$lower[, 2]),
+  Hi_95     = as.numeric(fc_future$upper[, 2]),
+  Tipe      = "Forecast"
+)
+
+p_final <- ggplot() +
+  # Selang kepercayaan 95%
+  geom_ribbon(data = df_fc,
+              aes(x = Waktu, ymin = Lo_95, ymax = Hi_95),
+              fill = "lightblue", alpha = 0.5) +
+  # Selang kepercayaan 80%
+  geom_ribbon(data = df_fc,
+              aes(x = Waktu, ymin = Lo_80, ymax = Hi_80),
+              fill = "steelblue", alpha = 0.4) +
+  # Garis historis
+  geom_line(data = df_hist,
+            aes(x = Waktu, y = Wisman),
+            colour = "black", linewidth = 0.9) +
+  # Garis forecast
+  geom_line(data = df_fc,
+            aes(x = Waktu, y = Wisman),
+            colour = "firebrick", linewidth = 1.1, linetype = "dashed") +
+  # Titik forecast
+  geom_point(data = df_fc,
+             aes(x = Waktu, y = Wisman),
+             colour = "firebrick", size = 3) +
+  # Label nilai forecast
+  geom_label(data = df_fc,
+             aes(x = Waktu, y = Wisman,
+                 label = scales::comma(round(Wisman))),
+             nudge_y = 50000, size = 3, colour = "firebrick",
+             label.padding = unit(0.2, "lines")) +
+  # Garis pemisah historis – forecast
+  geom_vline(xintercept = as.Date("2026-01-01"),
+             linetype = "dotted", colour = "grey40", linewidth = 0.8) +
+  annotate("text",
+           x = as.Date("2026-01-05"), y = max(df_hist$Wisman) * 0.92,
+           label = "Mulai\nForecast", size = 3, colour = "grey40", hjust = 0) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_x_date(date_labels = "%b %Y", date_breaks = "3 months") +
+  labs(
+    title    = "Peramalan Wisatawan Mancanegara: Januari – April 2026",
+    subtitle = paste("Model:", best_name,
+                     "| CI: 80% (biru tua) & 95% (biru muda)"),
+    x        = "Bulan",
+    y        = "Jumlah Wisatawan",
+    caption  = "Sumber: Data wisman1325.csv | Analisis Deret Waktu"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title    = element_text(face = "bold"),
+    axis.text.x   = element_text(angle = 45, hjust = 1)
+  )
+
+print(p_final)
+```
+
+
+```{r}
+# =============================================================================
+# RINGKASAN AKHIR ANALISIS
+# =============================================================================
+
+cat("\n", strrep("=", 70), "\n")
+cat("RINGKASAN AKHIR ANALISIS DERET WAKTU – WISATAWAN MANCANEGARA\n")
+cat(strrep("=", 70), "\n\n")
+
+cat("1. DATA\n")
+cat("   Total observasi       :", length(wisman_ts), "bulan\n")
+cat("   In-sample             :", length(wisman_in), "bulan (Jan 2013 – Des 2023)\n")
+cat("   Out-sample            :", length(wisman_out), "bulan (Jan 2024 – Des 2025)\n\n")
+
+cat("2. TRANSFORMASI\n")
+cat("   Lambda Box-Cox        :", round(lam, 4), "\n\n")
+
+cat("3. DIFERENSIASI (berdasarkan ndiffs/nsdiffs)\n")
+cat("   Diferensiasi musiman  : D =", D_seasonal, "\n")
+cat("   Diferensiasi reguler  : d =", d_regular, "\n\n")
+
+cat("4. MODEL TERBAIK\n")
+cat("   Nama model            :", best_name, "\n")
+cat("   AIC                   :", tabel_perbandingan$AIC[best_idx], "\n")
+cat("   BIC                   :", tabel_perbandingan$BIC[best_idx], "\n")
+cat("   RMSE (out-sample)     :", tabel_perbandingan$RMSE[best_idx], "\n")
+cat("   MAE  (out-sample)     :", tabel_perbandingan$MAE[best_idx], "\n")
+cat("   MAPE (out-sample)     :", tabel_perbandingan$MAPE[best_idx], "%\n\n")
+
+cat("5. PERAMALAN JANUARI – APRIL 2026\n")
+for (i in 1:n_future) {
+  cat(sprintf("   %-15s: %10s  [CI 95%%: %s – %s]\n",
+              tabel_forecast$Periode[i],
+              format(tabel_forecast$Point_Forecast[i], big.mark = "."),
+              format(tabel_forecast$Lo_95[i], big.mark = "."),
+              format(tabel_forecast$Hi_95[i], big.mark = ".")))
+}
+
+cat("\n", strrep("=", 70), "\n")
+cat(">>> Analisis selesai. <<<\n")
+cat(strrep("=", 70), "\n")
+
+# =============================================================================
+# AKHIR SKRIP
+# =============================================================================
+```
+
